@@ -1,0 +1,29 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+title: return.unapplied
+description: >-
+  Publicado pelo pay-ledger-ms quando a devolução, ou parte dela, não entra na conta.
+  Essa parte vai para a conta transitória, com métrica e alerta.
+type: object
+additionalProperties: false
+required: [return_id, payment_id, account_id, amount_cents, reason]
+properties:
+  return_id: {$ref: "#/$defs/id"}
+  payment_id: {$ref: "#/$defs/id"}
+  account_id: {$ref: "#/$defs/id"}
+  amount_cents:
+    $ref: "#/$defs/cents"
+    description: Só a parte que não entrou na conta.
+  reason:
+    description: >-
+      ACCOUNT_CLOSED, a conta está encerrada e nada entra; EXCEEDS_PAID_AMOUNT, o total
+      devolvido passaria do valor pago: entra até o valor pago, e só o excedente vem aqui.
+    enum: [ACCOUNT_CLOSED, EXCEEDS_PAID_AMOUNT]
+$defs:
+  cents:
+    description: Dinheiro é inteiro em centavos, maior que zero, dentro do int64.
+    type: integer
+    minimum: 1
+    maximum: 9223372036854775807
+  id:
+    type: string
+    pattern: "^[A-Za-z0-9._:-]{1,64}$"
