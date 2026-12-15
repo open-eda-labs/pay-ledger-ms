@@ -6,6 +6,8 @@ WORKDIR /src
 COPY . .
 # As consultas já conferidas ficam em .sqlx/: o build não precisa de banco.
 ENV SQLX_OFFLINE=true
+# A toolchain da imagem já é a 1.97.0; sem isto o rust-toolchain.toml baixaria clippy e rustfmt.
+ENV RUSTUP_TOOLCHAIN=1.97.0
 RUN cargo build --release --locked
 
 # glibc do bookworm, sem shell e sem root.
