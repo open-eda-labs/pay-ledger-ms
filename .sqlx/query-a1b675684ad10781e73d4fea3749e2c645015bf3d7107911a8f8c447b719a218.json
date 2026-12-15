@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, subject, payload, traceparent, created_at FROM outbox\n         WHERE published_at IS NULL ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED",
+  "query": "SELECT id, subject, payload, traceparent, created_at FROM outbox\n         WHERE published_at IS NULL ORDER BY id LIMIT $1",
   "describe": {
     "columns": [
       {
@@ -72,5 +72,5 @@
       false
     ]
   },
-  "hash": "d4823cf6d56d8520a20b2f368f709db846d3010a8ff067e3fb26be6e33525c45"
+  "hash": "a1b675684ad10781e73d4fea3749e2c645015bf3d7107911a8f8c447b719a218"
 }

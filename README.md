@@ -17,9 +17,12 @@ Só dados sintéticos.
   atrasa as outras. Disponível = lançado − reservado, nunca negativo (`CHECK` no banco).
 - Contas internas: `internal:spi-settlement` (contrapartida no SPI) e `internal:returns-suspense`
   (conta transitória das devoluções não aplicadas). Cada transação de lançamentos soma zero.
-- Devolução: credita até o valor pago, uma vez por `return_id`. Conta encerrada ou excedente vão
-  para a conta transitória e saem em `return.unapplied`. Confirmação no NATS só depois do commit.
-- Outbox: publica o que está sem marca, com `ce-id` = id da linha, e marca depois da confirmação do JetStream.
+- Devolução: credita até o valor pago, uma vez por `return_id`. Com a reserva ainda aberta, fica
+  pendente e entra na efetivação (ou vai para a transitória na liberação), na mesma transação.
+  Conta encerrada ou excedente vão para a conta transitória e saem em `return.unapplied`.
+  Mensagem fora do contrato vai crua para `quarantine`. Confirmação no NATS só depois do commit.
+- Outbox: publica o que está sem marca, com `ce-id` = id da linha, e marca depois de todas as
+  confirmações do JetStream, sem segurar conexão do banco enquanto espera.
 - Pronto: o health gRPC (`ledger.v1.LedgerService`) fica `NOT_SERVING` até o banco responder e migrar.
 
 ## Configuração

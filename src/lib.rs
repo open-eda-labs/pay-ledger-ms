@@ -65,8 +65,10 @@ pub async fn run(
         .set_not_serving::<LedgerServiceServer<Ledger>>()
         .await;
     let pool = PgPoolOptions::new()
-        // Uma conexão por comando em voo: a janela inteira de um stream cabe no pool.
-        .max_connections(WINDOW as u32)
+        // Uma janela inteira (32) presa numa conta travada ainda deixa 8 conexões para os outros
+        // streams, o publicador e o consumidor. Acima disso o comando espera conexão até o prazo
+        // e responde RETRY. A instância do PostgreSQL é dividida com os outros serviços.
+        .max_connections(40)
         // Prazo para conseguir conexão; estourado, o comando responde RETRY sem gravar nada.
         .acquire_timeout(Duration::from_secs(5))
         // Prazo do servidor por comando: o banco aborta a transação, nada é gravado e a resposta é RETRY.

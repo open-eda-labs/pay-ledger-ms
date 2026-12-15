@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE return_received SET pending = false WHERE payment_id = $1 AND pending",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8cf46627206705a3a71082802ae2ccdb084692b4fd4e866861ae069cf0a0d2d1"
+}

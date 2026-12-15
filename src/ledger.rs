@@ -8,11 +8,31 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     Error, outbox,
     proto::{ExecuteRequest, ExecuteResponse, Outcome, execute_request::Command},
+    returns,
 };
 
 /// Contrapartida no SPI de todo pagamento efetivado e de toda devolução recebida.
 pub(crate) const SPI_SETTLEMENT: &str = "internal:spi-settlement";
-pub(crate) const OVERFLOW: &str = "estouro de int64 em centavos";
+
+/// Estouro de int64 em centavos: erro permanente, repetir dá o mesmo estouro.
+#[derive(Debug)]
+pub(crate) struct Overflow;
+
+impl std::fmt::Display for Overflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("estouro de int64 em centavos")
+    }
+}
+
+impl std::error::Error for Overflow {}
+
+/// Id do contrato: `^[A-Za-z0-9._:-]{1,64}$`.
+pub(crate) fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".:_-".contains(&b))
+}
 
 /// O que a chave de idempotência guarda: mesma chave com outro corpo é conflito.
 struct Body<'a> {
@@ -24,7 +44,7 @@ struct Body<'a> {
 
 fn parse(req: &ExecuteRequest) -> Option<Body<'_>> {
     let (kind, reserve) = match req.command.as_ref()? {
-        Command::Reserve(r) if r.amount_cents > 0 && !r.account_id.is_empty() => {
+        Command::Reserve(r) if r.amount_cents > 0 && valid_id(&r.account_id) => {
             ("reserve", Some((r.account_id.as_str(), r.amount_cents)))
         }
         Command::Reserve(_) => return None,
@@ -35,7 +55,7 @@ fn parse(req: &ExecuteRequest) -> Option<Body<'_>> {
         .command_id
         .strip_prefix(req.payment_id.as_str())
         .and_then(|rest| rest.strip_prefix(':'));
-    (!req.payment_id.is_empty() && key == Some(kind)).then_some(Body {
+    (valid_id(&req.payment_id) && key == Some(kind)).then_some(Body {
         payment_id: &req.payment_id,
         kind,
         reserve,
@@ -47,13 +67,17 @@ pub(crate) async fn execute(pool: &PgPool, req: ExecuteRequest) -> ExecuteRespon
         None => (Outcome::Conflict, false),
         Some(body) => {
             let traceparent = outbox::traceparent(&req.traceparent);
-            apply(pool, &req.command_id, &body, &traceparent)
-                .await
-                .unwrap_or_else(|error| {
-                    // A transação caiu antes do commit: nada foi gravado, o cliente repete.
-                    tracing::warn!(%error, command_id = req.command_id, "comando não gravado");
+            match apply(pool, &req.command_id, &body, &traceparent).await {
+                Ok(result) => result,
+                // Permanente: nada é guardado, e repetir daria o mesmo conflito.
+                Err(error) if error.is::<Overflow>() => (Outcome::Conflict, false),
+                Err(error) => {
+                    // Falha antes ou durante o commit: o efeito pode ter sido gravado; a
+                    // repetição com o mesmo command_id responde duplicate=true.
+                    tracing::warn!(%error, command_id = req.command_id, "comando sem confirmação");
                     (Outcome::Retry, false)
-                })
+                }
+            }
         }
     };
     ExecuteResponse {
@@ -121,19 +145,14 @@ async fn stored(
     body: &Body<'_>,
 ) -> Result<(Outcome, bool), Error> {
     let stored = sqlx::query!(
-        "SELECT payment_id, kind, account_id, amount_cents, outcome FROM command WHERE command_id = $1",
+        "SELECT account_id, amount_cents, outcome FROM command WHERE command_id = $1",
         command_id
     )
     .fetch_one(tx)
     .await?;
+    // O command_id já fixa pagamento e comando; o corpo que sobra é conta e valor.
     let (account_id, amount_cents) = body.reserve.unzip();
-    let same = (
-        stored.payment_id.as_str(),
-        stored.kind.as_str(),
-        stored.account_id.as_deref(),
-        stored.amount_cents,
-    ) == (body.payment_id, body.kind, account_id, amount_cents);
-    if !same {
+    if (stored.account_id.as_deref(), stored.amount_cents) != (account_id, amount_cents) {
         return Ok((Outcome::Conflict, false));
     }
     let outcome = stored
@@ -165,14 +184,14 @@ async fn reserve(
     let available = account
         .posted_cents
         .checked_sub(account.reserved_cents)
-        .ok_or(OVERFLOW)?;
+        .ok_or(Overflow)?;
     if amount_cents > available {
         return Ok(Outcome::InsufficientFunds);
     }
     let reserved = account
         .reserved_cents
         .checked_add(amount_cents)
-        .ok_or(OVERFLOW)?;
+        .ok_or(Overflow)?;
     sqlx::query!(
         "INSERT INTO reservation (payment_id, account_id, amount_cents) VALUES ($1, $2, $3)",
         payment_id,
@@ -220,7 +239,7 @@ async fn finish(
     let settle = body.kind == "settle";
     let Some(amount_cents) = sqlx::query_scalar!(
         "UPDATE reservation
-         SET state = CASE WHEN $2 THEN 'SETTLED' ELSE 'RELEASED' END, finished_at = now()
+         SET state = CASE WHEN $2 THEN 'SETTLED' ELSE 'RELEASED' END
          WHERE payment_id = $1 AND state = 'OPEN' RETURNING amount_cents",
         payment_id,
         settle
@@ -233,7 +252,7 @@ async fn finish(
     let reserved = account
         .reserved_cents
         .checked_sub(amount_cents)
-        .ok_or(OVERFLOW)?;
+        .ok_or(Overflow)?;
     let (posted, entry) = if settle {
         debit(
             tx,
@@ -248,6 +267,8 @@ async fn finish(
         (account.posted_cents, None)
     };
     changed(tx, &account_id, posted, reserved, entry, traceparent).await?;
+    // Devoluções que chegaram com a reserva aberta entram agora, na mesma transação.
+    returns::resolve_pending(tx, payment_id).await?;
     Ok(Outcome::Applied)
 }
 
@@ -260,8 +281,8 @@ async fn debit(
     posted_cents: i64,
     amount_cents: i64,
 ) -> Result<(i64, Option<Value>), Error> {
-    let posted = posted_cents.checked_sub(amount_cents).ok_or(OVERFLOW)?;
-    let debit = amount_cents.checked_neg().ok_or(OVERFLOW)?;
+    let posted = posted_cents.checked_sub(amount_cents).ok_or(Overflow)?;
+    let debit = amount_cents.checked_neg().ok_or(Overflow)?;
     let (entry_id, booked_at) = book(tx, command_id, account_id, payment_id, debit).await?;
     book(tx, command_id, SPI_SETTLEMENT, payment_id, amount_cents).await?;
     let entry = entry(entry_id, payment_id, amount_cents, "DEBIT", booked_at)?;
@@ -323,7 +344,7 @@ pub(crate) async fn changed(
     )
     .fetch_one(&mut *tx)
     .await?;
-    let available = posted_cents.checked_sub(reserved_cents).ok_or(OVERFLOW)?;
+    let available = posted_cents.checked_sub(reserved_cents).ok_or(Overflow)?;
     let mut payload = json!({
         "account_id": account_id,
         "version": version,
@@ -334,4 +355,19 @@ pub(crate) async fn changed(
         payload["entry"] = entry;
     }
     outbox::add(tx, "ledger.changed", payload, traceparent).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_id;
+
+    #[test]
+    fn ids_follow_the_contract_pattern() {
+        assert!(valid_id("acc-0001:x_y.z"));
+        assert!(valid_id(&"a".repeat(64)));
+        assert!(valid_id("a"));
+        for invalid in ["", "tem espaço", "acentuação", "a/b", &"a".repeat(65)] {
+            assert!(!valid_id(invalid), "{invalid}");
+        }
+    }
 }

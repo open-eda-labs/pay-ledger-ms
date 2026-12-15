@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO return_received (return_id, payment_id, account_id, amount_cents)\n           VALUES ($1, $2, $3, $4) ON CONFLICT (return_id) DO NOTHING RETURNING true AS \"claimed!\"",
+  "query": "INSERT INTO return_received (return_id, payment_id, account_id, amount_cents, traceparent)\n           VALUES ($1, $2, $3, $4, $5) ON CONFLICT (return_id) DO NOTHING RETURNING true AS \"claimed!\"",
   "describe": {
     "columns": [
       {
@@ -15,12 +15,13 @@
         "Text",
         "Text",
         "Text",
-        "Int8"
+        "Int8",
+        "Text"
       ]
     },
     "nullable": [
       null
     ]
   },
-  "hash": "ac4ba1e9f562b4cc9569fbce40a31c4c2a017b0e81fdc4c3a673ba71b9ece0df"
+  "hash": "289bda0c695f087b48fa78ee55edd04d4a3dd8e291fc050e1b2d802472a85d19"
 }

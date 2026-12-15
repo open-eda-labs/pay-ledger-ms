@@ -1,4 +1,5 @@
 //! Consumidor de return.received: credita a devolução uma vez por return_id, até o valor pago.
+//! Com a reserva do pagamento ainda aberta, guarda e aplica na efetivação ou na liberação.
 //! O que não entra na conta vai para a conta transitória e sai em return.unapplied.
 
 use std::time::Duration;
@@ -10,11 +11,11 @@ use async_nats::jetstream::{
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool};
 
 use crate::{
     Error,
-    ledger::{OVERFLOW, SPI_SETTLEMENT, book, changed, entry},
+    ledger::{Overflow, SPI_SETTLEMENT, book, changed, entry, valid_id},
     outbox,
 };
 
@@ -35,6 +36,11 @@ struct ReturnReceived {
     amount_cents: i64,
 }
 
+struct Account {
+    posted_cents: i64,
+    reserved_cents: i64,
+}
+
 pub(crate) async fn consume_forever(pool: PgPool, js: jetstream::Context) {
     loop {
         if let Err(error) = consume(&pool, &js).await {
@@ -50,10 +56,6 @@ async fn consume(pool: &PgPool, js: &jetstream::Context) -> Result<(), Error> {
         filter_subject: "return.received".into(),
         // Confirmação manual, só depois do commit.
         ack_policy: AckPolicy::Explicit,
-        // Tempo para aplicar antes da reentrega: bem acima do prazo de 5 s do banco.
-        ack_wait: Duration::from_secs(30),
-        // Na prática sem limite: devolução descartada é dinheiro que o SPI já liquidou e nunca entraria.
-        max_deliver: i64::MAX,
         ..Default::default()
     };
     let consumer = js
@@ -69,35 +71,32 @@ async fn consume(pool: &PgPool, js: &jetstream::Context) -> Result<(), Error> {
 }
 
 async fn handle(pool: &PgPool, message: jetstream::Message) {
-    let acked = match parse(&message) {
-        None => {
-            // Nunca vai passar: sai da fila sem efeito, e o log avisa.
-            tracing::error!("return.received inválido; descartado sem efeito");
-            message.ack_with(AckKind::Term).await
+    let stored = match parse(&message) {
+        Err(reason) => quarantine(pool, &message.payload, reason).await,
+        Ok(ret) => apply(pool, &ret, &traceparent(&message)).await,
+    };
+    let acked = match stored {
+        Ok(()) => message.ack().await,
+        Err(error) => {
+            tracing::warn!(%error, "return.received não gravada");
+            // deviation: retentativa no caminho do dinheiro, idempotente por return_id; sem ela a devolução liquidada se perde.
+            message.ack_with(AckKind::Nak(Some(NAK_DELAY))).await
         }
-        Some(ret) => match apply(pool, &ret, &traceparent(&message)).await {
-            Ok(()) => message.ack().await,
-            Err(error) => {
-                tracing::warn!(%error, return_id = ret.return_id, "devolução não gravada");
-                message.ack_with(AckKind::Nak(Some(NAK_DELAY))).await
-            }
-        },
     };
     if let Err(error) = acked {
-        // A mensagem volta depois do ack_wait; o return_id barra o efeito repetido.
+        // A mensagem volta; o return_id barra o efeito repetido.
         tracing::warn!(%error, "confirmação não chegou ao NATS");
     }
 }
 
-fn parse(message: &jetstream::Message) -> Option<ReturnReceived> {
-    serde_json::from_slice::<ReturnReceived>(&message.payload)
-        .ok()
-        .filter(|r| {
-            r.amount_cents > 0
-                && !r.return_id.is_empty()
-                && !r.payment_id.is_empty()
-                && !r.account_id.is_empty()
-        })
+fn parse(message: &jetstream::Message) -> Result<ReturnReceived, &'static str> {
+    let ret = serde_json::from_slice::<ReturnReceived>(&message.payload)
+        .map_err(|_| "corpo fora do esquema de return.received")?;
+    let valid = ret.amount_cents > 0
+        && valid_id(&ret.return_id)
+        && valid_id(&ret.payment_id)
+        && valid_id(&ret.account_id);
+    valid.then_some(ret).ok_or("valor ou id fora do contrato")
 }
 
 fn traceparent(message: &jetstream::Message) -> String {
@@ -109,15 +108,29 @@ fn traceparent(message: &jetstream::Message) -> String {
     outbox::traceparent(received)
 }
 
+/// Mensagem que nunca vai passar: guardada crua para análise, e a fila segue.
+async fn quarantine(pool: &PgPool, payload: &[u8], reason: &str) -> Result<(), Error> {
+    sqlx::query!(
+        "INSERT INTO quarantine (payload, reason) VALUES ($1, $2)",
+        payload,
+        reason
+    )
+    .execute(pool)
+    .await?;
+    tracing::error!(reason, "return.received em quarentena");
+    Ok(())
+}
+
 async fn apply(pool: &PgPool, ret: &ReturnReceived, traceparent: &str) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     let claimed = sqlx::query_scalar!(
-        r#"INSERT INTO return_received (return_id, payment_id, account_id, amount_cents)
-           VALUES ($1, $2, $3, $4) ON CONFLICT (return_id) DO NOTHING RETURNING true AS "claimed!""#,
+        r#"INSERT INTO return_received (return_id, payment_id, account_id, amount_cents, traceparent)
+           VALUES ($1, $2, $3, $4, $5) ON CONFLICT (return_id) DO NOTHING RETURNING true AS "claimed!""#,
         ret.return_id,
         ret.payment_id,
         ret.account_id,
-        ret.amount_cents
+        ret.amount_cents,
+        traceparent
     )
     .fetch_optional(&mut *tx)
     .await?;
@@ -125,6 +138,44 @@ async fn apply(pool: &PgPool, ret: &ReturnReceived, traceparent: &str) -> Result
         tracing::info!(return_id = ret.return_id, "devolução repetida; sem efeito");
         return Ok(());
     }
+    resolve(&mut tx, ret, traceparent).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Aplica as devoluções que esperavam a reserva do pagamento terminar, na ordem de chegada.
+pub(crate) async fn resolve_pending(tx: &mut PgConnection, payment_id: &str) -> Result<(), Error> {
+    let pending = sqlx::query!(
+        "SELECT return_id, account_id, amount_cents, traceparent FROM return_received
+         WHERE payment_id = $1 AND pending ORDER BY received_at, return_id",
+        payment_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query!(
+        "UPDATE return_received SET pending = false WHERE payment_id = $1 AND pending",
+        payment_id
+    )
+    .execute(&mut *tx)
+    .await?;
+    for row in pending {
+        let ret = ReturnReceived {
+            return_id: row.return_id,
+            payment_id: payment_id.to_owned(),
+            account_id: row.account_id,
+            amount_cents: row.amount_cents,
+        };
+        resolve(tx, &ret, &row.traceparent).await?;
+    }
+    Ok(())
+}
+
+/// Credita até o valor pago; com a reserva aberta, guarda para depois.
+async fn resolve(
+    tx: &mut PgConnection,
+    ret: &ReturnReceived,
+    traceparent: &str,
+) -> Result<(), Error> {
     let account = sqlx::query_as!(
         Account,
         "SELECT posted_cents, reserved_cents FROM account WHERE id = $1 AND NOT closed FOR UPDATE",
@@ -132,44 +183,59 @@ async fn apply(pool: &PgPool, ret: &ReturnReceived, traceparent: &str) -> Result
     )
     .fetch_optional(&mut *tx)
     .await?;
-    // Conta encerrada ou desconhecida: nada entra.
-    let (credited, reason) = match account {
-        None => (0, "ACCOUNT_CLOSED"),
-        Some(_) => (room(&mut tx, ret).await?, "EXCEEDS_PAID_AMOUNT"),
+    // Conta desconhecida também cai aqui, como encerrada (pergunta aberta ao Rafa).
+    let Some(account) = account else {
+        return post(tx, ret, None, 0, "ACCOUNT_CLOSED", traceparent).await;
     };
-    post(tx, ret, account, credited, reason, traceparent).await
-}
-
-struct Account {
-    posted_cents: i64,
-    reserved_cents: i64,
-}
-
-/// Quanto da devolução entra: o total devolvido nunca passa do valor pago (decisão do Rafa).
-async fn room(tx: &mut PgConnection, ret: &ReturnReceived) -> Result<i64, Error> {
-    let paid = sqlx::query_scalar!(
-        "SELECT amount_cents FROM reservation
-         WHERE payment_id = $1 AND account_id = $2 AND state = 'SETTLED'",
-        ret.payment_id,
-        ret.account_id
-    )
-    .fetch_optional(&mut *tx)
-    .await?
-    .unwrap_or(0);
+    let Some(paid) = paid(tx, ret).await? else {
+        sqlx::query!(
+            "UPDATE return_received SET pending = true WHERE return_id = $1",
+            ret.return_id
+        )
+        .execute(tx)
+        .await?;
+        return Ok(());
+    };
     let returned = sqlx::query_scalar!(
         r#"SELECT coalesce(sum(credited_cents), 0)::bigint AS "returned!"
-           FROM return_received WHERE payment_id = $1 AND return_id <> $2"#,
-        ret.payment_id,
-        ret.return_id
+           FROM return_received WHERE payment_id = $1"#,
+        ret.payment_id
     )
     .fetch_one(&mut *tx)
     .await?;
-    Ok(ret.amount_cents.min(paid.saturating_sub(returned).max(0)))
+    // Total devolvido nunca passa do valor pago (decisão do Rafa, 2026-12-14).
+    let credited = ret.amount_cents.min(paid.saturating_sub(returned));
+    post(
+        tx,
+        ret,
+        Some(account),
+        credited,
+        "EXCEEDS_PAID_AMOUNT",
+        traceparent,
+    )
+    .await
+}
+
+/// Valor pago na conta; None enquanto a reserva está aberta.
+async fn paid(tx: &mut PgConnection, ret: &ReturnReceived) -> Result<Option<i64>, Error> {
+    let reservation = sqlx::query!(
+        "SELECT amount_cents, state FROM reservation WHERE payment_id = $1 AND account_id = $2",
+        ret.payment_id,
+        ret.account_id
+    )
+    .fetch_optional(tx)
+    .await?;
+    Ok(match reservation {
+        Some(r) if r.state == "OPEN" => None,
+        Some(r) if r.state == "SETTLED" => Some(r.amount_cents),
+        // Liberada, ou sem reserva nesta conta: nada foi pago.
+        _ => Some(0),
+    })
 }
 
 /// Soma zero: sai da contrapartida do SPI o valor inteiro; entra na conta e na transitória.
 async fn post(
-    mut tx: Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     ret: &ReturnReceived,
     account: Option<Account>,
     credited: i64,
@@ -177,9 +243,9 @@ async fn post(
     traceparent: &str,
 ) -> Result<(), Error> {
     let transaction_id = format!("return:{}", ret.return_id);
-    let from_spi = ret.amount_cents.checked_neg().ok_or(OVERFLOW)?;
+    let from_spi = ret.amount_cents.checked_neg().ok_or(Overflow)?;
     book(
-        &mut tx,
+        tx,
         &transaction_id,
         SPI_SETTLEMENT,
         &ret.payment_id,
@@ -187,29 +253,12 @@ async fn post(
     )
     .await?;
     if let Some(account) = account.filter(|_| credited > 0) {
-        credit(
-            &mut tx,
-            ret,
-            &transaction_id,
-            account,
-            credited,
-            traceparent,
-        )
-        .await?;
+        credit(tx, ret, &transaction_id, account, credited, traceparent).await?;
     }
-    let unapplied = ret.amount_cents.checked_sub(credited).ok_or(OVERFLOW)?;
+    let unapplied = ret.amount_cents.checked_sub(credited).ok_or(Overflow)?;
     if unapplied > 0 {
-        suspend(
-            &mut tx,
-            ret,
-            &transaction_id,
-            unapplied,
-            reason,
-            traceparent,
-        )
-        .await?;
+        suspend(tx, ret, &transaction_id, unapplied, reason, traceparent).await?;
     }
-    tx.commit().await?;
     Ok(())
 }
 
@@ -229,7 +278,7 @@ async fn credit(
         credited,
     )
     .await?;
-    let posted = account.posted_cents.checked_add(credited).ok_or(OVERFLOW)?;
+    let posted = account.posted_cents.checked_add(credited).ok_or(Overflow)?;
     let entry = entry(entry_id, &ret.payment_id, credited, "CREDIT", booked_at)?;
     changed(
         tx,
@@ -274,12 +323,5 @@ async fn suspend(
         reason,
         "devolução não aplicada; valor na conta transitória"
     );
-    sqlx::query!(
-        "UPDATE return_received SET unapplied_reason = $2 WHERE return_id = $1",
-        ret.return_id,
-        reason
-    )
-    .execute(tx)
-    .await?;
     Ok(())
 }

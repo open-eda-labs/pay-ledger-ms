@@ -67,16 +67,17 @@ pub(crate) async fn publish_forever(pool: PgPool, js: jetstream::Context) {
 
 /// Publica um lote. `true` quando não havia nada a publicar.
 async fn publish_batch(pool: &PgPool, js: &jetstream::Context) -> Result<bool, Error> {
-    let mut tx = pool.begin().await?;
-    // SKIP LOCKED: outra réplica pega as linhas que esta não segurou.
+    // Sem transação aberta durante a publicação: a conexão volta ao pool antes de falar com o NATS.
+    // Outra réplica publicaria as mesmas linhas de novo; quem lê deduplica pelo ce-id.
     let rows = sqlx::query!(
         "SELECT id, subject, payload, traceparent, created_at FROM outbox
-         WHERE published_at IS NULL ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED",
+         WHERE published_at IS NULL ORDER BY id LIMIT $1",
         BATCH
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(pool)
     .await?;
     let mut ids = Vec::with_capacity(rows.len());
+    let mut confirmations = Vec::with_capacity(rows.len());
     for row in rows {
         let mut headers = HeaderMap::new();
         // ce-id é o id da linha: o mesmo em todo reenvio.
@@ -85,19 +86,20 @@ async fn publish_batch(pool: &PgPool, js: &jetstream::Context) -> Result<bool, E
         headers.insert("ce-type", row.subject.as_str());
         headers.insert("ce-time", row.created_at.format(&Rfc3339)?.as_str());
         headers.insert("traceparent", row.traceparent.as_str());
-        // O segundo await espera a confirmação do JetStream; sem ela a linha fica sem marca.
-        js.publish_with_headers(row.subject, headers, row.payload.to_string().into())
-            .await?
+        let confirmation = js
+            .publish_with_headers(row.subject, headers, row.payload.to_string().into())
             .await?;
+        confirmations.push(confirmation.into_future());
         ids.push(row.id);
     }
+    // Marca só depois de todas as confirmações do JetStream; uma falha deixa o lote sem marca.
+    futures::future::try_join_all(confirmations).await?;
     sqlx::query!(
         "UPDATE outbox SET published_at = now() WHERE id = ANY($1)",
         &ids
     )
-    .execute(&mut *tx)
+    .execute(pool)
     .await?;
-    tx.commit().await?;
     Ok(ids.is_empty())
 }
 
