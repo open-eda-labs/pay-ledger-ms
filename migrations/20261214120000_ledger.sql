@@ -50,7 +50,7 @@ CREATE TABLE return_received (
     payment_id text NOT NULL,
     account_id text NOT NULL,
     amount_cents bigint NOT NULL CHECK (amount_cents > 0),
-    credited_cents bigint,
+    credited_cents bigint NOT NULL DEFAULT 0,
     unapplied_reason text,
     received_at timestamptz NOT NULL DEFAULT now()
 );

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE reservation\n         SET state = CASE WHEN $2 THEN 'SETTLED' ELSE 'RELEASED' END, finished_at = now()\n         WHERE payment_id = $1 AND state = 'OPEN' RETURNING amount_cents",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "amount_cents",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "reservation",
+            "name": "amount_cents"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "11b54a1e07d9760dbed525112cedcec4005ffc52205c36ebd2374a72cd16f90f"
+}

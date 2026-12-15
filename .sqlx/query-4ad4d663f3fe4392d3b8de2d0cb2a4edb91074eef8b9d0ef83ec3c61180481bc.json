@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT coalesce(sum(credited_cents), 0)::bigint AS \"returned!\"\n           FROM return_received WHERE payment_id = $1 AND return_id <> $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "returned!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4ad4d663f3fe4392d3b8de2d0cb2a4edb91074eef8b9d0ef83ec3c61180481bc"
+}

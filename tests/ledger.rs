@@ -35,6 +35,7 @@ const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-
 const WAIT: Duration = Duration::from_secs(20);
 
 struct Infra {
+    db_url: String,
     db: PgConnectOptions,
     nats_url: String,
     _pg: Option<ContainerAsync<Postgres>>,
@@ -42,8 +43,8 @@ struct Infra {
 }
 
 async fn infra() -> Infra {
-    let (db, pg) = match std::env::var("DATABASE_URL") {
-        Ok(url) => (url.parse().unwrap(), None),
+    let (db_url, pg) = match std::env::var("DATABASE_URL") {
+        Ok(url) => (url, None),
         Err(_) => {
             let pg = Postgres::default()
                 .with_host_auth()
@@ -51,17 +52,19 @@ async fn infra() -> Infra {
                 .start()
                 .await
                 .unwrap();
-            let admin = PgConnectOptions::new()
-                .host(&pg.get_host().await.unwrap().to_string())
-                .port(pg.get_host_port_ipv4(5432).await.unwrap())
-                .username("postgres")
-                .database("postgres");
-            let mut conn = PgConnection::connect_with(&admin).await.unwrap();
-            sqlx::raw_sql(include_str!("roles.sql"))
-                .execute(&mut conn)
+            let host = format!(
+                "{}:{}",
+                pg.get_host().await.unwrap(),
+                pg.get_host_port_ipv4(5432).await.unwrap()
+            );
+            let mut admin = PgConnection::connect(&format!("postgres://postgres@{host}/postgres"))
                 .await
                 .unwrap();
-            (admin.username("pay_ledger"), Some(pg))
+            sqlx::raw_sql(include_str!("roles.sql"))
+                .execute(&mut admin)
+                .await
+                .unwrap();
+            (format!("postgres://pay_ledger@{host}/postgres"), Some(pg))
         }
     };
     let (nats_url, nats) = match std::env::var("NATS_URL") {
@@ -94,7 +97,8 @@ async fn infra() -> Infra {
         .await
         .unwrap();
     Infra {
-        db,
+        db: db_url.parse().unwrap(),
+        db_url,
         nats_url,
         _pg: pg,
         _nats: nats,
@@ -111,7 +115,12 @@ struct Svc {
 async fn spawn_service(db: PgConnectOptions, nats_url: String) -> Channel {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(pay_ledger_ms::run(listener, db, nats_url));
+    tokio::spawn(pay_ledger_ms::run(
+        listener,
+        db,
+        nats_url,
+        std::future::pending(),
+    ));
     Channel::from_shared(format!("http://{addr}"))
         .unwrap()
         .connect()
@@ -127,6 +136,14 @@ async fn health(channel: &Channel) -> i32 {
         .await
         .map(|r| r.into_inner().status)
         .unwrap_or_default()
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 async fn wait_ready(channel: &Channel) {
@@ -145,7 +162,10 @@ async fn start() -> Svc {
     wait_ready(&channel).await;
     Svc {
         client: LedgerServiceClient::new(channel),
-        db: PgPoolOptions::new().connect_with(infra.db.clone()).await.unwrap(),
+        db: PgPoolOptions::new()
+            .connect_with(infra.db.clone())
+            .await
+            .unwrap(),
         nats: async_nats::connect(&infra.nats_url).await.unwrap(),
         _infra: infra,
     }
@@ -180,7 +200,10 @@ fn release(payment: &str) -> ExecuteRequest {
     request(payment, "release", Command::Release(Release {}))
 }
 
-async fn exec(client: &mut LedgerServiceClient<Channel>, reqs: Vec<ExecuteRequest>) -> Vec<ExecuteResponse> {
+async fn exec(
+    client: &mut LedgerServiceClient<Channel>,
+    reqs: Vec<ExecuteRequest>,
+) -> Vec<ExecuteResponse> {
     let n = reqs.len();
     let mut out = client
         .execute(tokio_stream::iter(reqs))
@@ -189,7 +212,12 @@ async fn exec(client: &mut LedgerServiceClient<Channel>, reqs: Vec<ExecuteReques
         .into_inner();
     let mut responses = Vec::new();
     while responses.len() < n {
-        responses.push(out.message().await.unwrap().expect("stream fechou antes da resposta"));
+        responses.push(
+            out.message()
+                .await
+                .unwrap()
+                .expect("stream fechou antes da resposta"),
+        );
     }
     responses
 }
@@ -233,7 +261,11 @@ async fn balance(db: &PgPool, account: &str) -> (i64, i64) {
 }
 
 async fn count(db: &PgPool, sql: &'static str, arg: &str) -> i64 {
-    sqlx::query_scalar(sql).bind(arg).fetch_one(db).await.unwrap()
+    sqlx::query_scalar(sql)
+        .bind(arg)
+        .fetch_one(db)
+        .await
+        .unwrap()
 }
 
 /// Regras 1 a 4 do sistema, no banco inteiro.
@@ -290,7 +322,11 @@ async fn publish_return(svc: &Svc, body: Value) {
 }
 
 /// Próxima mensagem do assunto cujo corpo tem `key` igual a `value`.
-async fn next_where(sub: &mut async_nats::Subscriber, key: &str, value: &str) -> async_nats::Message {
+async fn next_where(
+    sub: &mut async_nats::Subscriber,
+    key: &str,
+    value: &str,
+) -> async_nats::Message {
     timeout(WAIT, async {
         loop {
             let msg = sub.next().await.unwrap();
@@ -348,16 +384,28 @@ async fn same_command_id_returns_stored_outcome() {
 
     let first = exec_one(&mut svc, reserve(&payment, &account, 400)).await;
     let second = exec_one(&mut svc, reserve(&payment, &account, 400)).await;
-    assert_eq!((outcome(&first), first.duplicate), (Outcome::Applied, false));
-    assert_eq!((outcome(&second), second.duplicate), (Outcome::Applied, true));
+    assert_eq!(
+        (outcome(&first), first.duplicate),
+        (Outcome::Applied, false)
+    );
+    assert_eq!(
+        (outcome(&second), second.duplicate),
+        (Outcome::Applied, true)
+    );
     assert_eq!(second.command_id, format!("{payment}:reserve"));
 
     // Recusa guardada também volta igual: AM04 é final.
     let poor = uid("pay");
     let first = exec_one(&mut svc, reserve(&poor, &account, 700)).await;
     let second = exec_one(&mut svc, reserve(&poor, &account, 700)).await;
-    assert_eq!((outcome(&first), first.duplicate), (Outcome::InsufficientFunds, false));
-    assert_eq!((outcome(&second), second.duplicate), (Outcome::InsufficientFunds, true));
+    assert_eq!(
+        (outcome(&first), first.duplicate),
+        (Outcome::InsufficientFunds, false)
+    );
+    assert_eq!(
+        (outcome(&second), second.duplicate),
+        (Outcome::InsufficientFunds, true)
+    );
 
     assert_eq!(balance(&svc.db, &account).await, (1_000, 400));
     let reservations = "SELECT count(*) FROM reservation WHERE account_id = $1";
@@ -376,7 +424,10 @@ async fn same_command_id_different_body_is_conflict() {
 
     let r = exec_one(&mut svc, reserve(&payment, &account, 100)).await;
     assert_eq!(outcome(&r), Outcome::Applied);
-    for changed in [reserve(&payment, &account, 200), reserve(&payment, &other, 100)] {
+    for changed in [
+        reserve(&payment, &account, 200),
+        reserve(&payment, &other, 100),
+    ] {
         let r = exec_one(&mut svc, changed).await;
         assert_eq!((outcome(&r), r.duplicate), (Outcome::Conflict, false));
     }
@@ -393,12 +444,17 @@ async fn concurrent_reserves_never_overspend() {
     // 100 reservas de 100 em 4 streams de 25, todas ao mesmo tempo: saldo para 10.
     let streams = (0..4).map(|_| {
         let mut client = svc.client.clone();
-        let reqs = (0..25).map(|_| reserve(&uid("pay"), &account, 100)).collect();
+        let reqs = (0..25)
+            .map(|_| reserve(&uid("pay"), &account, 100))
+            .collect();
         async move { exec(&mut client, reqs).await }
     });
     let responses = futures::future::join_all(streams).await.concat();
 
-    let applied = responses.iter().filter(|r| outcome(r) == Outcome::Applied).count();
+    let applied = responses
+        .iter()
+        .filter(|r| outcome(r) == Outcome::Applied)
+        .count();
     let refused = responses
         .iter()
         .filter(|r| outcome(r) == Outcome::InsufficientFunds)
@@ -454,7 +510,10 @@ async fn blocked_account_does_not_delay_others() {
         .expect("conta bloqueada não andou depois de liberada")
         .unwrap()
         .unwrap();
-    assert_eq!((r.command_id.as_str(), outcome(&r)), (stuck_id.as_str(), Outcome::Applied));
+    assert_eq!(
+        (r.command_id.as_str(), outcome(&r)),
+        (stuck_id.as_str(), Outcome::Applied)
+    );
     drop(tx);
     assert_books(&svc.db).await;
 }
@@ -505,7 +564,7 @@ async fn outbox_row_exists_iff_effect_exists() {
     locker.rollback().await.unwrap();
 
     let r = call.await.unwrap().remove(0);
-    assert_eq!(outcome(&r), Outcome::Retry);
+    assert_eq!((outcome(&r), r.duplicate), (Outcome::Retry, false));
     assert_eq!(count(&svc.db, reservations, &payment).await, 0);
     assert_eq!(count(&svc.db, commands, &payment).await, 0);
     assert_eq!(count(&svc.db, events, &account).await, 0);
@@ -573,12 +632,15 @@ async fn return_exceeding_paid_amount_credits_up_to_paid() {
     let first = uid("ret");
     publish_return(
         &svc,
-        json!({"return_id": first, "payment_id": payment, "account_id": account, "amount_cents": 500}),
+        json!({"return_id": first, "payment_id": payment, "account_id": account, "amount_cents": 301}),
     )
     .await;
     let msg = next_where(&mut unapplied, "return_id", &first).await;
     let body: Value = serde_json::from_slice(&msg.payload).unwrap();
-    assert_eq!((body["amount_cents"].as_i64(), body["reason"].as_str()), (Some(200), Some("EXCEEDS_PAID_AMOUNT")));
+    assert_eq!(
+        (body["amount_cents"].as_i64(), body["reason"].as_str()),
+        (Some(1), Some("EXCEEDS_PAID_AMOUNT"))
+    );
     assert_eq!(balance(&svc.db, &account).await, (1_000, 0));
 
     let msg = loop {
@@ -588,7 +650,13 @@ async fn return_exceeding_paid_amount_credits_up_to_paid() {
             break body;
         }
     };
-    assert_eq!((msg["posted_cents"].as_i64(), msg["available_cents"].as_i64()), (Some(1_000), Some(1_000)));
+    assert_eq!(
+        (
+            msg["posted_cents"].as_i64(),
+            msg["available_cents"].as_i64()
+        ),
+        (Some(1_000), Some(1_000))
+    );
     assert_eq!(msg["entry"]["amount_cents"].as_i64(), Some(300));
     assert_eq!(msg["entry"]["payment_id"], payment.as_str());
 
@@ -601,7 +669,24 @@ async fn return_exceeding_paid_amount_credits_up_to_paid() {
     .await;
     let msg = next_where(&mut unapplied, "return_id", &second).await;
     let body: Value = serde_json::from_slice(&msg.payload).unwrap();
-    assert_eq!((body["amount_cents"].as_i64(), body["reason"].as_str()), (Some(100), Some("EXCEEDS_PAID_AMOUNT")));
+    assert_eq!(
+        (body["amount_cents"].as_i64(), body["reason"].as_str()),
+        (Some(100), Some("EXCEEDS_PAID_AMOUNT"))
+    );
+
+    // Pagamento que o ledger não efetivou: nada foi pago, nada entra.
+    let unknown = uid("ret");
+    publish_return(
+        &svc,
+        json!({"return_id": unknown, "payment_id": uid("pay"), "account_id": account, "amount_cents": 50}),
+    )
+    .await;
+    let msg = next_where(&mut unapplied, "return_id", &unknown).await;
+    let body: Value = serde_json::from_slice(&msg.payload).unwrap();
+    assert_eq!(
+        (body["amount_cents"].as_i64(), body["reason"].as_str()),
+        (Some(50), Some("EXCEEDS_PAID_AMOUNT"))
+    );
     assert_eq!(balance(&svc.db, &account).await, (1_000, 0));
     assert_books(&svc.db).await;
 }
@@ -611,9 +696,7 @@ async fn repeated_return_id_credits_once() {
     let mut svc = start().await;
     let account = open_account(&svc.db, 1_000).await;
     let payment = pay(&mut svc, &account, 300).await;
-    let ret = |id: &str, cents: i64| {
-        json!({"return_id": id, "payment_id": payment, "account_id": account, "amount_cents": cents})
-    };
+    let ret = |id: &str, cents: i64| json!({"return_id": id, "payment_id": payment, "account_id": account, "amount_cents": cents});
 
     let repeated = uid("ret");
     publish_return(&svc, ret(&repeated, 100)).await;
@@ -651,15 +734,32 @@ async fn invalid_commands_are_conflict_without_effect() {
     ];
     let ids: Vec<String> = invalid.iter().map(|r| r.command_id.clone()).collect();
     for r in exec(&mut svc.client, invalid).await {
-        assert_eq!((outcome(&r), r.duplicate), (Outcome::Conflict, false), "{}", r.command_id);
+        assert_eq!(
+            (outcome(&r), r.duplicate),
+            (Outcome::Conflict, false),
+            "{}",
+            r.command_id
+        );
     }
     for id in &ids {
-        assert_eq!(count(&svc.db, "SELECT count(*) FROM command WHERE command_id = $1", id).await, 0);
+        assert_eq!(
+            count(
+                &svc.db,
+                "SELECT count(*) FROM command WHERE command_id = $1",
+                id
+            )
+            .await,
+            0
+        );
     }
 
     // O maior int64 não estoura conta nenhuma: é só saldo insuficiente.
     let r = exec_one(&mut svc, reserve(&uid("pay"), &account, i64::MAX)).await;
     assert_eq!(outcome(&r), Outcome::InsufficientFunds);
+    // O menor valor válido é um centavo.
+    let tiny = open_account(&svc.db, 1).await;
+    let r = exec_one(&mut svc, reserve(&uid("pay"), &tiny, 1)).await;
+    assert_eq!(outcome(&r), Outcome::Applied);
 
     assert_eq!(balance(&svc.db, &account).await, (1_000, 0));
     let events = "SELECT count(*) FROM outbox WHERE payload->>'account_id' = $1";
@@ -672,13 +772,28 @@ async fn reservation_ends_only_once() {
     let account = open_account(&svc.db, 1_000).await;
 
     let released = uid("pay");
-    assert_eq!(outcome(&exec_one(&mut svc, reserve(&released, &account, 100)).await), Outcome::Applied);
-    assert_eq!(outcome(&exec_one(&mut svc, release(&released)).await), Outcome::Applied);
-    assert_eq!(outcome(&exec_one(&mut svc, settle(&released)).await), Outcome::Conflict);
+    assert_eq!(
+        outcome(&exec_one(&mut svc, reserve(&released, &account, 100)).await),
+        Outcome::Applied
+    );
+    assert_eq!(
+        outcome(&exec_one(&mut svc, release(&released)).await),
+        Outcome::Applied
+    );
+    assert_eq!(
+        outcome(&exec_one(&mut svc, settle(&released)).await),
+        Outcome::Conflict
+    );
 
     let settled = pay(&mut svc, &account, 200).await;
-    assert_eq!(outcome(&exec_one(&mut svc, release(&settled)).await), Outcome::Conflict);
-    assert_eq!(outcome(&exec_one(&mut svc, settle(&uid("pay"))).await), Outcome::Conflict);
+    assert_eq!(
+        outcome(&exec_one(&mut svc, release(&settled)).await),
+        Outcome::Conflict
+    );
+    assert_eq!(
+        outcome(&exec_one(&mut svc, settle(&uid("pay"))).await),
+        Outcome::Conflict
+    );
 
     assert_eq!(balance(&svc.db, &account).await, (800, 0));
     assert_books(&svc.db).await;
@@ -687,11 +802,7 @@ async fn reservation_ends_only_once() {
 #[tokio::test]
 async fn database_down_at_startup_is_not_ready_and_retries() {
     let infra = infra().await;
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let target = format!("{}:{}", infra.db.get_host(), infra.db.get_port());
     let channel = spawn_service(
         infra.db.clone().host("127.0.0.1").port(port),
@@ -716,9 +827,126 @@ async fn database_down_at_startup_is_not_ready_and_retries() {
     });
     wait_ready(&channel).await;
 
-    let db = PgPoolOptions::new().connect_with(infra.db.clone()).await.unwrap();
+    let db = PgPoolOptions::new()
+        .connect_with(infra.db.clone())
+        .await
+        .unwrap();
     let account = open_account(&db, 1_000).await;
     let mut client = LedgerServiceClient::new(channel);
-    let r = exec(&mut client, vec![reserve(&uid("pay"), &account, 100)]).await.remove(0);
+    let r = exec(&mut client, vec![reserve(&uid("pay"), &account, 100)])
+        .await
+        .remove(0);
     assert_eq!(outcome(&r), Outcome::Applied);
+}
+
+#[tokio::test]
+async fn invalid_return_is_dropped_without_effect() {
+    let mut svc = start().await;
+    let account = open_account(&svc.db, 1_000).await;
+    let payment = pay(&mut svc, &account, 300).await;
+    let ret = |id: &str, cents: i64| json!({"return_id": id, "payment_id": payment, "account_id": account, "amount_cents": cents});
+
+    publish_return(&svc, ret(&uid("ret"), 0)).await;
+    publish_return(&svc, json!("não é uma devolução")).await;
+    let mut extra = ret(&uid("ret"), 100);
+    extra["extra"] = json!(1);
+    publish_return(&svc, extra).await;
+    for field in ["return_id", "payment_id", "account_id"] {
+        let mut empty = ret(&uid("ret"), 100);
+        empty[field] = json!("");
+        publish_return(&svc, empty).await;
+    }
+    // A fila segue: a devolução válida seguinte, de um centavo, entra.
+    publish_return(&svc, ret(&uid("ret"), 1)).await;
+    wait_posted(&svc.db, &account, 701).await;
+
+    let by_payment = "SELECT count(*) FROM return_received WHERE payment_id = $1";
+    assert_eq!(count(&svc.db, by_payment, &payment).await, 1);
+    let by_account = "SELECT count(*) FROM return_received WHERE account_id = $1";
+    assert_eq!(count(&svc.db, by_account, &account).await, 1);
+    // Nenhuma ficou esperando reentrega: as inválidas saíram da fila.
+    let mut consumer: jetstream::consumer::PullConsumer = jetstream::new(svc.nats.clone())
+        .get_stream("PAY")
+        .await
+        .unwrap()
+        .get_consumer("pay-ledger-ms")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let info = consumer.info().await.unwrap();
+            if (info.num_ack_pending, info.num_pending) == (0, 0) {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("devolução inválida esperando reentrega");
+    assert_books(&svc.db).await;
+}
+
+#[tokio::test]
+async fn binary_reads_env_and_stops_on_sigterm() {
+    let infra = infra().await;
+    let port = free_port();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_pay-ledger-ms"))
+        .env("DATABASE_URL", &infra.db_url)
+        .env("NATS_URL", &infra.nats_url)
+        .env("GRPC_ADDR", format!("127.0.0.1:{port}"))
+        .spawn()
+        .unwrap();
+    let channel = timeout(WAIT, async {
+        loop {
+            if let Ok(channel) = Channel::from_shared(format!("http://127.0.0.1:{port}"))
+                .unwrap()
+                .connect()
+                .await
+            {
+                return channel;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("binário não abriu a porta");
+    wait_ready(&channel).await;
+    drop(channel);
+
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
+        .await
+        .unwrap();
+    assert!(status.success(), "saída depois do SIGTERM: {status}");
+}
+
+#[tokio::test]
+async fn return_redelivered_after_database_failure() {
+    let mut svc = start().await;
+    let account = open_account(&svc.db, 1_000).await;
+    let payment = pay(&mut svc, &account, 300).await;
+
+    // O banco não aceita a gravação por mais que o prazo de 5 s: a devolução não é confirmada.
+    let mut locker = svc.db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE return_received IN EXCLUSIVE MODE")
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    publish_return(
+        &svc,
+        json!({"return_id": uid("ret"), "payment_id": payment, "account_id": account, "amount_cents": 100}),
+    )
+    .await;
+    sleep(Duration::from_secs(6)).await;
+    locker.rollback().await.unwrap();
+
+    // Volta do NATS e entra uma vez.
+    wait_posted(&svc.db, &account, 800).await;
+    let rows = "SELECT count(*) FROM return_received WHERE payment_id = $1";
+    assert_eq!(count(&svc.db, rows, &payment).await, 1);
+    assert_books(&svc.db).await;
 }
