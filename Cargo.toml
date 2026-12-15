@@ -26,6 +26,9 @@ uuid = { version = "1", features = ["v4"] }
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
+# Confere os eventos publicados contra contract/events; sem resolver referência remota.
+jsonschema = { version = "=0.66.1", default-features = false }
+serde_yaml_ng = "=0.10.0"
 testcontainers = "0.29"
 testcontainers-modules = { version = "0.16", features = ["postgres"] }
 

@@ -24,7 +24,6 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::{sleep, timeout},
 };
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use tonic_health::pb::{
     HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
@@ -33,6 +32,10 @@ use tonic_health::pb::{
 const SERVICE: &str = "ledger.v1.LedgerService";
 const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 const WAIT: Duration = Duration::from_secs(20);
+// Mesmas imagens, com digest, do compose.yaml do pay-platform.
+const PG_TAG: &str = "18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328";
+const NATS_TAG: &str =
+    "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00";
 
 struct Infra {
     db_url: String,
@@ -48,7 +51,7 @@ async fn infra() -> Infra {
         Err(_) => {
             let pg = Postgres::default()
                 .with_host_auth()
-                .with_tag("18.7")
+                .with_tag(PG_TAG)
                 .start()
                 .await
                 .unwrap();
@@ -70,22 +73,38 @@ async fn infra() -> Infra {
     let (nats_url, nats) = match std::env::var("NATS_URL") {
         Ok(url) => (url, None),
         Err(_) => {
-            let nats = GenericImage::new("nats", "2.11.17-alpine")
-                .with_exposed_port(4222.tcp())
-                .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
-                .with_cmd(["-js"])
-                .start()
-                .await
-                .unwrap();
-            let url = format!(
-                "nats://{}:{}",
-                nats.get_host().await.unwrap(),
-                nats.get_host_port_ipv4(4222).await.unwrap()
-            );
+            let (url, nats) = start_nats().await;
             (url, Some(nats))
         }
     };
-    let js = jetstream::new(async_nats::connect(&nats_url).await.unwrap());
+    create_stream(&nats_url).await;
+    Infra {
+        db: db_url.parse().unwrap(),
+        db_url,
+        nats_url,
+        _pg: pg,
+        _nats: nats,
+    }
+}
+
+async fn start_nats() -> (String, ContainerAsync<GenericImage>) {
+    let nats = GenericImage::new("nats", NATS_TAG)
+        .with_exposed_port(4222.tcp())
+        .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
+        .with_cmd(["-js"])
+        .start()
+        .await
+        .unwrap();
+    let url = format!(
+        "nats://{}:{}",
+        nats.get_host().await.unwrap(),
+        nats.get_host_port_ipv4(4222).await.unwrap()
+    );
+    (url, nats)
+}
+
+async fn create_stream(nats_url: &str) {
+    let js = jetstream::new(async_nats::connect(nats_url).await.unwrap());
     // stream.json só traz o que a CLI exige; o resto é o padrão do JetStream, como no nats-init.
     let mut stream = serde_json::to_value(jetstream::stream::Config::default()).unwrap();
     let contract: Value =
@@ -96,13 +115,6 @@ async fn infra() -> Infra {
     js.get_or_create_stream(serde_json::from_value::<jetstream::stream::Config>(stream).unwrap())
         .await
         .unwrap();
-    Infra {
-        db: db_url.parse().unwrap(),
-        db_url,
-        nats_url,
-        _pg: pg,
-        _nats: nats,
-    }
 }
 
 struct Svc {
@@ -157,7 +169,10 @@ async fn wait_ready(channel: &Channel) {
 }
 
 async fn start() -> Svc {
-    let infra = infra().await;
+    start_with(infra().await).await
+}
+
+async fn start_with(infra: Infra) -> Svc {
     let channel = spawn_service(infra.db.clone(), infra.nats_url.clone()).await;
     wait_ready(&channel).await;
     Svc {
@@ -307,13 +322,17 @@ async fn pay(svc: &mut Svc, account: &str, cents: i64) -> String {
 }
 
 async fn publish_return(svc: &Svc, body: Value) {
+    publish_return_with(&svc.nats, body).await;
+}
+
+async fn publish_return_with(nats: &async_nats::Client, body: Value) {
     let mut headers = HeaderMap::new();
     headers.insert("ce-id", uid("evt").as_str());
     headers.insert("ce-source", "pay-command-ms");
     headers.insert("ce-type", "return.received");
     headers.insert("ce-time", "2026-12-14T15:30:01Z");
     headers.insert("traceparent", TRACEPARENT);
-    jetstream::new(svc.nats.clone())
+    jetstream::new(nats.clone())
         .publish_with_headers("return.received", headers, body.to_string().into())
         .await
         .unwrap()
@@ -332,12 +351,96 @@ async fn next_where(
             let msg = sub.next().await.unwrap();
             let body: Value = serde_json::from_slice(&msg.payload).unwrap();
             if body[key] == value {
+                assert_contract(&msg, &body);
                 return msg;
             }
         }
     })
     .await
     .expect("evento não publicado")
+}
+
+fn schema(name: &str) -> Value {
+    let path = format!(
+        "{}/contract/events/{name}/schema.yaml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_yaml_ng::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Corpo e cabeçalhos do evento publicado conferem com o contrato (contract/events).
+fn assert_contract(msg: &async_nats::Message, body: &Value) {
+    let subject = msg.subject.as_str();
+    if let Err(error) = jsonschema::validate(&schema(subject), body) {
+        panic!("{subject} fora do contrato: {error}: {body}");
+    }
+    let headers = msg.headers.as_ref().expect("evento sem cabeçalhos");
+    let headers: serde_json::Map<String, Value> =
+        ["ce-id", "ce-source", "ce-type", "ce-time", "traceparent"]
+            .into_iter()
+            .filter_map(|name| {
+                headers
+                    .get(name)
+                    .map(|v| (name.to_owned(), json!(v.as_str())))
+            })
+            .collect();
+    let headers = Value::Object(headers);
+    if let Err(error) = jsonschema::validate(&schema("headers"), &headers) {
+        panic!("cabeçalhos de {subject} fora do contrato: {error}: {headers}");
+    }
+    assert_eq!(headers["ce-source"], "pay-ledger-ms");
+    assert_eq!(headers["ce-type"], subject);
+}
+
+/// Espera a devolução ser gravada (aplicada, pendente ou não aplicada).
+async fn wait_return(db: &PgPool, return_id: &str) {
+    timeout(WAIT, async {
+        let rows = "SELECT count(*) FROM return_received WHERE return_id = $1";
+        while count(db, rows, return_id).await == 0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("devolução não gravada");
+}
+
+/// Trava o outbox, roda `action` e derruba a sessão do banco que parou na gravação do outbox:
+/// é o processo caindo entre a gravação do efeito e a do outbox.
+async fn kill_at_outbox<T: Send + 'static>(
+    db: &PgPool,
+    action: impl Future<Output = T> + Send + 'static,
+) -> T {
+    let mut locker = db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE outbox IN EXCLUSIVE MODE")
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    let call = tokio::spawn(action);
+    let pid: i32 = timeout(WAIT, async {
+        loop {
+            let pid = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO outbox%'",
+            )
+            .fetch_optional(db)
+            .await
+            .unwrap();
+            if let Some(pid) = pid {
+                return pid;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("nada chegou ao outbox");
+    let killed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+        .bind(pid)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert!(killed);
+    locker.rollback().await.unwrap();
+    call.await.unwrap()
 }
 
 async fn wait_posted(db: &PgPool, account: &str, posted: i64) {
@@ -461,122 +564,6 @@ async fn concurrent_reserves_never_overspend() {
         .count();
     assert_eq!((applied, refused), (10, 90));
     assert_eq!(balance(&svc.db, &account).await, (1_000, 1_000));
-    assert_books(&svc.db).await;
-}
-
-#[tokio::test]
-async fn blocked_account_does_not_delay_others() {
-    let mut svc = start().await;
-    let blocked = open_account(&svc.db, 1_000).await;
-    let mut others = Vec::new();
-    for _ in 0..5 {
-        others.push(open_account(&svc.db, 1_000).await);
-    }
-
-    let mut blocker = svc.db.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM account WHERE id = $1 FOR UPDATE")
-        .bind(&blocked)
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
-
-    let (tx, rx) = tokio::sync::mpsc::channel(32);
-    let mut out = svc
-        .client
-        .execute(ReceiverStream::new(rx))
-        .await
-        .unwrap()
-        .into_inner();
-    let stuck = reserve(&uid("pay"), &blocked, 100);
-    let stuck_id = stuck.command_id.clone();
-    tx.send(stuck).await.unwrap();
-    for account in &others {
-        tx.send(reserve(&uid("pay"), account, 100)).await.unwrap();
-    }
-
-    for _ in &others {
-        let r = timeout(Duration::from_secs(3), out.message())
-            .await
-            .expect("conta livre esperou a conta bloqueada")
-            .unwrap()
-            .unwrap();
-        assert_ne!(r.command_id, stuck_id);
-        assert_eq!(outcome(&r), Outcome::Applied);
-    }
-
-    blocker.rollback().await.unwrap();
-    let r = timeout(Duration::from_secs(3), out.message())
-        .await
-        .expect("conta bloqueada não andou depois de liberada")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (r.command_id.as_str(), outcome(&r)),
-        (stuck_id.as_str(), Outcome::Applied)
-    );
-    drop(tx);
-    assert_books(&svc.db).await;
-}
-
-#[tokio::test]
-async fn outbox_row_exists_iff_effect_exists() {
-    let mut svc = start().await;
-    let account = open_account(&svc.db, 1_000).await;
-    let payment = uid("pay");
-    let events = "SELECT count(*) FROM outbox WHERE payload->>'account_id' = $1";
-    let reservations = "SELECT count(*) FROM reservation WHERE payment_id = $1";
-    let commands = "SELECT count(*) FROM command WHERE payment_id = $1";
-
-    // Segura o outbox: a transação do comando grava o efeito e para na linha do outbox.
-    let mut locker = svc.db.begin().await.unwrap();
-    sqlx::query("LOCK TABLE outbox IN EXCLUSIVE MODE")
-        .execute(&mut *locker)
-        .await
-        .unwrap();
-    let mut client = svc.client.clone();
-    let req = reserve(&payment, &account, 300);
-    let call = tokio::spawn(async move { exec(&mut client, vec![req]).await });
-
-    // Derruba a sessão do serviço entre a gravação do efeito e a do outbox.
-    let pid: i32 = timeout(WAIT, async {
-        loop {
-            let pid = sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity
-                 WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO outbox%'",
-            )
-            .fetch_optional(&svc.db)
-            .await
-            .unwrap();
-            if let Some(pid) = pid {
-                return pid;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("comando não chegou ao outbox");
-    let killed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
-        .bind(pid)
-        .fetch_one(&svc.db)
-        .await
-        .unwrap();
-    assert!(killed);
-    locker.rollback().await.unwrap();
-
-    let r = call.await.unwrap().remove(0);
-    assert_eq!((outcome(&r), r.duplicate), (Outcome::Retry, false));
-    assert_eq!(count(&svc.db, reservations, &payment).await, 0);
-    assert_eq!(count(&svc.db, commands, &payment).await, 0);
-    assert_eq!(count(&svc.db, events, &account).await, 0);
-    assert_eq!(balance(&svc.db, &account).await, (1_000, 0));
-
-    // O cliente repete com a mesma chave: um efeito e uma linha no outbox.
-    let r = exec_one(&mut svc, reserve(&payment, &account, 300)).await;
-    assert_eq!((outcome(&r), r.duplicate), (Outcome::Applied, false));
-    assert_eq!(count(&svc.db, reservations, &payment).await, 1);
-    assert_eq!(count(&svc.db, commands, &payment).await, 1);
-    assert_eq!(count(&svc.db, events, &account).await, 1);
-    assert_eq!(balance(&svc.db, &account).await, (1_000, 300));
     assert_books(&svc.db).await;
 }
 
@@ -727,6 +714,8 @@ async fn invalid_commands_are_conflict_without_effect() {
         reserve(&uid("pay"), &account, -1),
         reserve(&uid("pay"), &account, i64::MIN),
         reserve(&uid("pay"), "", 100),
+        reserve(&uid("pay"), "tem espaço", 100),
+        reserve(&"p".repeat(65), &account, 100),
         reserve("", &account, 100),
         wrong_id,
         wrong_kind,
@@ -840,53 +829,6 @@ async fn database_down_at_startup_is_not_ready_and_retries() {
 }
 
 #[tokio::test]
-async fn invalid_return_is_dropped_without_effect() {
-    let mut svc = start().await;
-    let account = open_account(&svc.db, 1_000).await;
-    let payment = pay(&mut svc, &account, 300).await;
-    let ret = |id: &str, cents: i64| json!({"return_id": id, "payment_id": payment, "account_id": account, "amount_cents": cents});
-
-    publish_return(&svc, ret(&uid("ret"), 0)).await;
-    publish_return(&svc, json!("não é uma devolução")).await;
-    let mut extra = ret(&uid("ret"), 100);
-    extra["extra"] = json!(1);
-    publish_return(&svc, extra).await;
-    for field in ["return_id", "payment_id", "account_id"] {
-        let mut empty = ret(&uid("ret"), 100);
-        empty[field] = json!("");
-        publish_return(&svc, empty).await;
-    }
-    // A fila segue: a devolução válida seguinte, de um centavo, entra.
-    publish_return(&svc, ret(&uid("ret"), 1)).await;
-    wait_posted(&svc.db, &account, 701).await;
-
-    let by_payment = "SELECT count(*) FROM return_received WHERE payment_id = $1";
-    assert_eq!(count(&svc.db, by_payment, &payment).await, 1);
-    let by_account = "SELECT count(*) FROM return_received WHERE account_id = $1";
-    assert_eq!(count(&svc.db, by_account, &account).await, 1);
-    // Nenhuma ficou esperando reentrega: as inválidas saíram da fila.
-    let mut consumer: jetstream::consumer::PullConsumer = jetstream::new(svc.nats.clone())
-        .get_stream("PAY")
-        .await
-        .unwrap()
-        .get_consumer("pay-ledger-ms")
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(3), async {
-        loop {
-            let info = consumer.info().await.unwrap();
-            if (info.num_ack_pending, info.num_pending) == (0, 0) {
-                return;
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("devolução inválida esperando reentrega");
-    assert_books(&svc.db).await;
-}
-
-#[tokio::test]
 async fn binary_reads_env_and_stops_on_sigterm() {
     let infra = infra().await;
     let port = free_port();
@@ -949,4 +891,383 @@ async fn return_redelivered_after_database_failure() {
     let rows = "SELECT count(*) FROM return_received WHERE payment_id = $1";
     assert_eq!(count(&svc.db, rows, &payment).await, 1);
     assert_books(&svc.db).await;
+}
+
+#[tokio::test]
+async fn blocked_account_does_not_delay_others() {
+    let svc = start().await;
+    let blocked = open_account(&svc.db, 1_000).await;
+    let mut others = Vec::new();
+    for _ in 0..5 {
+        others.push(open_account(&svc.db, 1_000).await);
+    }
+
+    let mut blocker = svc.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM account WHERE id = $1 FOR UPDATE")
+        .bind(&blocked)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    // Um stream com a janela inteira, 32 comandos, presa na conta travada.
+    let stuck: Vec<ExecuteRequest> = (0..32)
+        .map(|_| reserve(&uid("pay"), &blocked, 10))
+        .collect();
+    let mut client = svc.client.clone();
+    let stuck = tokio::spawn(async move { exec(&mut client, stuck).await });
+    sleep(Duration::from_millis(300)).await;
+
+    // Outro stream, com outras contas, anda enquanto isso.
+    let free = others
+        .iter()
+        .map(|a| reserve(&uid("pay"), a, 100))
+        .collect();
+    let mut client = svc.client.clone();
+    let responses = timeout(Duration::from_secs(3), exec(&mut client, free))
+        .await
+        .expect("conta livre esperou a conta bloqueada");
+    assert!(responses.iter().all(|r| outcome(r) == Outcome::Applied));
+    assert!(!stuck.is_finished());
+
+    blocker.rollback().await.unwrap();
+    let responses = timeout(Duration::from_secs(3), stuck)
+        .await
+        .expect("conta bloqueada não andou depois de liberada")
+        .unwrap();
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|r| outcome(r) == Outcome::Applied)
+            .count(),
+        32
+    );
+    assert_eq!(balance(&svc.db, &blocked).await, (1_000, 320));
+    assert_books(&svc.db).await;
+}
+
+#[tokio::test]
+async fn outbox_row_exists_iff_effect_exists() {
+    let mut svc = start().await;
+    let account = open_account(&svc.db, 1_000).await;
+    let payment = uid("pay");
+    let events = "SELECT count(*) FROM outbox WHERE payload->>'account_id' = $1";
+    let commands = "SELECT count(*) FROM command WHERE payment_id = $1";
+    let open = "SELECT count(*) FROM reservation WHERE payment_id = $1 AND state = 'OPEN'";
+
+    // Reserva: cai entre efeito e outbox, nada fica; o cliente repete e entra uma vez.
+    let mut client = svc.client.clone();
+    let req = reserve(&payment, &account, 300);
+    let r = kill_at_outbox(&svc.db, async move { exec(&mut client, vec![req]).await }).await;
+    assert_eq!((outcome(&r[0]), r[0].duplicate), (Outcome::Retry, false));
+    assert_eq!(count(&svc.db, open, &payment).await, 0);
+    assert_eq!(count(&svc.db, commands, &payment).await, 0);
+    assert_eq!(count(&svc.db, events, &account).await, 0);
+    assert_eq!(balance(&svc.db, &account).await, (1_000, 0));
+    let r = exec_one(&mut svc, reserve(&payment, &account, 300)).await;
+    assert_eq!((outcome(&r), r.duplicate), (Outcome::Applied, false));
+    assert_eq!(count(&svc.db, events, &account).await, 1);
+
+    // Efetivação: idem.
+    let mut client = svc.client.clone();
+    let req = settle(&payment);
+    let r = kill_at_outbox(&svc.db, async move { exec(&mut client, vec![req]).await }).await;
+    assert_eq!(outcome(&r[0]), Outcome::Retry);
+    assert_eq!(count(&svc.db, open, &payment).await, 1);
+    assert_eq!(count(&svc.db, commands, &payment).await, 1);
+    assert_eq!(count(&svc.db, events, &account).await, 1);
+    assert_eq!(balance(&svc.db, &account).await, (1_000, 300));
+    let r = exec_one(&mut svc, settle(&payment)).await;
+    assert_eq!((outcome(&r), r.duplicate), (Outcome::Applied, false));
+    assert_eq!(count(&svc.db, events, &account).await, 2);
+    assert_eq!(balance(&svc.db, &account).await, (700, 0));
+
+    // Devolução: cai, não é confirmada no NATS, volta e entra uma vez.
+    let return_id = uid("ret");
+    let body = json!({"return_id": return_id, "payment_id": payment, "account_id": account, "amount_cents": 100});
+    let nats = svc.nats.clone();
+    kill_at_outbox(
+        &svc.db,
+        async move { publish_return_with(&nats, body).await },
+    )
+    .await;
+    let rows = "SELECT count(*) FROM return_received WHERE return_id = $1";
+    assert_eq!(count(&svc.db, rows, &return_id).await, 0);
+    assert_eq!(balance(&svc.db, &account).await, (700, 0));
+    wait_posted(&svc.db, &account, 800).await;
+    assert_eq!(count(&svc.db, rows, &return_id).await, 1);
+    assert_eq!(count(&svc.db, events, &account).await, 3);
+    assert_books(&svc.db).await;
+}
+
+#[tokio::test]
+async fn invalid_return_is_quarantined_without_effect() {
+    let mut svc = start().await;
+    let account = open_account(&svc.db, 1_000).await;
+    let payment = pay(&mut svc, &account, 300).await;
+    let ret = |id: &str, cents: i64| json!({"return_id": id, "payment_id": payment, "account_id": account, "amount_cents": cents});
+
+    let mut invalid = vec![
+        ret(&uid("ret"), 0),
+        json!(format!("não é uma devolução {payment}")),
+    ];
+    let mut extra = ret(&uid("ret"), 100);
+    extra["extra"] = json!(1);
+    invalid.push(extra);
+    for field in ["return_id", "payment_id", "account_id"] {
+        for bad in ["", "tem espaço", &"x".repeat(65)] {
+            let mut body = ret(&uid("ret"), 100);
+            body[field] = json!(bad);
+            invalid.push(body);
+        }
+    }
+    let n = i64::try_from(invalid.len()).unwrap();
+    for body in invalid {
+        publish_return(&svc, body).await;
+    }
+    // A fila segue: a devolução válida seguinte, de um centavo, entra.
+    publish_return(&svc, ret(&uid("ret"), 1)).await;
+    wait_posted(&svc.db, &account, 701).await;
+
+    let by_payment = "SELECT count(*) FROM return_received WHERE payment_id = $1";
+    assert_eq!(count(&svc.db, by_payment, &payment).await, 1);
+    let by_account = "SELECT count(*) FROM return_received WHERE account_id = $1";
+    assert_eq!(count(&svc.db, by_account, &account).await, 1);
+    // Cada inválida ficou guardada, crua, na quarentena; as com payment_id ou account_id
+    // trocados ainda levam o outro, então todas casam por um dos dois.
+    let quarantined = "SELECT count(*) FROM quarantine
+                       WHERE convert_from(payload, 'UTF8') LIKE '%' || $1 || '%'";
+    let by_payment = count(&svc.db, quarantined, &payment).await;
+    assert!(by_payment >= 1);
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM quarantine
+         WHERE convert_from(payload, 'UTF8') LIKE '%' || $1 || '%'
+            OR convert_from(payload, 'UTF8') LIKE '%' || $2 || '%'",
+    )
+    .bind(&payment)
+    .bind(&account)
+    .fetch_one(&svc.db)
+    .await
+    .unwrap();
+    assert_eq!(total, n);
+    // Nenhuma ficou esperando reentrega: todas foram confirmadas depois de gravadas.
+    let mut consumer: jetstream::consumer::PullConsumer = jetstream::new(svc.nats.clone())
+        .get_stream("PAY")
+        .await
+        .unwrap()
+        .get_consumer("pay-ledger-ms")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let info = consumer.info().await.unwrap();
+            if (info.num_ack_pending, info.num_pending) == (0, 0) {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("devolução inválida esperando reentrega");
+    assert_books(&svc.db).await;
+}
+
+#[tokio::test]
+async fn return_before_settle_is_credited_on_settle() {
+    let mut svc = start().await;
+    let account = open_account(&svc.db, 1_000).await;
+    let payment = uid("pay");
+    let r = exec_one(&mut svc, reserve(&payment, &account, 300)).await;
+    assert_eq!(outcome(&r), Outcome::Applied);
+    let mut unapplied = svc.nats.subscribe("return.unapplied").await.unwrap();
+    let mut changed = svc.nats.subscribe("ledger.changed").await.unwrap();
+
+    // A devolução chega com a reserva ainda aberta: fica guardada, sem efeito.
+    let return_id = uid("ret");
+    publish_return(
+        &svc,
+        json!({"return_id": return_id, "payment_id": payment, "account_id": account, "amount_cents": 400}),
+    )
+    .await;
+    wait_return(&svc.db, &return_id).await;
+    assert_eq!(balance(&svc.db, &account).await, (1_000, 300));
+    let entries = "SELECT count(*) FROM entry WHERE transaction_id = 'return:' || $1";
+    assert_eq!(count(&svc.db, entries, &return_id).await, 0);
+
+    // A efetivação aplica a pendente na mesma transação: entra até o valor pago.
+    let r = exec_one(&mut svc, settle(&payment)).await;
+    assert_eq!(outcome(&r), Outcome::Applied);
+    assert_eq!(balance(&svc.db, &account).await, (1_000, 0));
+    let msg = next_where(&mut unapplied, "return_id", &return_id).await;
+    let body: Value = serde_json::from_slice(&msg.payload).unwrap();
+    assert_eq!(
+        (body["amount_cents"].as_i64(), body["reason"].as_str()),
+        (Some(100), Some("EXCEEDS_PAID_AMOUNT"))
+    );
+    let credit = loop {
+        let msg = next_where(&mut changed, "account_id", &account).await;
+        let body: Value = serde_json::from_slice(&msg.payload).unwrap();
+        if body["entry"]["kind"] == "CREDIT" {
+            break body;
+        }
+    };
+    assert_eq!(credit["entry"]["amount_cents"].as_i64(), Some(300));
+    assert_eq!(credit["posted_cents"].as_i64(), Some(1_000));
+    assert_books(&svc.db).await;
+}
+
+#[tokio::test]
+async fn return_on_released_reservation_goes_to_suspense() {
+    let mut svc = start().await;
+    let account = open_account(&svc.db, 1_000).await;
+    let mut unapplied = svc.nats.subscribe("return.unapplied").await.unwrap();
+
+    // Reserva já liberada: nada foi pago, nada entra.
+    let released = uid("pay");
+    assert_eq!(
+        outcome(&exec_one(&mut svc, reserve(&released, &account, 300)).await),
+        Outcome::Applied
+    );
+    assert_eq!(
+        outcome(&exec_one(&mut svc, release(&released)).await),
+        Outcome::Applied
+    );
+    let first = uid("ret");
+    publish_return(
+        &svc,
+        json!({"return_id": first, "payment_id": released, "account_id": account, "amount_cents": 100}),
+    )
+    .await;
+    let msg = next_where(&mut unapplied, "return_id", &first).await;
+    let body: Value = serde_json::from_slice(&msg.payload).unwrap();
+    assert_eq!(
+        (body["amount_cents"].as_i64(), body["reason"].as_str()),
+        (Some(100), Some("EXCEEDS_PAID_AMOUNT"))
+    );
+
+    // Pendente numa reserva que depois é liberada: vai inteira para a transitória.
+    let pending = uid("pay");
+    assert_eq!(
+        outcome(&exec_one(&mut svc, reserve(&pending, &account, 300)).await),
+        Outcome::Applied
+    );
+    let second = uid("ret");
+    publish_return(
+        &svc,
+        json!({"return_id": second, "payment_id": pending, "account_id": account, "amount_cents": 200}),
+    )
+    .await;
+    wait_return(&svc.db, &second).await;
+    assert_eq!(
+        outcome(&exec_one(&mut svc, release(&pending)).await),
+        Outcome::Applied
+    );
+    let msg = next_where(&mut unapplied, "return_id", &second).await;
+    let body: Value = serde_json::from_slice(&msg.payload).unwrap();
+    assert_eq!(
+        (body["amount_cents"].as_i64(), body["reason"].as_str()),
+        (Some(200), Some("EXCEEDS_PAID_AMOUNT"))
+    );
+    assert_eq!(balance(&svc.db, &account).await, (1_000, 0));
+    assert_books(&svc.db).await;
+}
+
+#[tokio::test]
+async fn ledger_changed_follows_every_change() {
+    let mut svc = start().await;
+    let account = open_account(&svc.db, 1_000).await;
+    let mut changed = svc.nats.subscribe("ledger.changed").await.unwrap();
+    let (a, b) = (uid("pay"), uid("pay"));
+
+    for req in [
+        reserve(&a, &account, 300),
+        reserve(&b, &account, 200),
+        settle(&a),
+        release(&b),
+    ] {
+        assert_eq!(outcome(&exec_one(&mut svc, req).await), Outcome::Applied);
+    }
+    let mut events = Vec::new();
+    for _ in 0..4 {
+        let msg = next_where(&mut changed, "account_id", &account).await;
+        events.push(serde_json::from_slice::<Value>(&msg.payload).unwrap());
+    }
+    let state: Vec<_> = events
+        .iter()
+        .map(|e| {
+            (
+                e["version"].as_i64(),
+                e["posted_cents"].as_i64(),
+                e["available_cents"].as_i64(),
+            )
+        })
+        .collect();
+    // A abertura é a versão 1; cada mudança sobe 1.
+    assert_eq!(
+        state,
+        [
+            (Some(2), Some(1_000), Some(700)),
+            (Some(3), Some(1_000), Some(500)),
+            (Some(4), Some(700), Some(500)),
+            (Some(5), Some(700), Some(700)),
+        ]
+    );
+    assert!(events[0].get("entry").is_none());
+    assert!(events[3].get("entry").is_none());
+    let debit = &events[2]["entry"];
+    assert_eq!(
+        (
+            debit["kind"].as_str(),
+            debit["amount_cents"].as_i64(),
+            debit["payment_id"].as_str()
+        ),
+        (Some("DEBIT"), Some(300), Some(a.as_str()))
+    );
+}
+
+#[tokio::test]
+async fn outbox_marks_only_after_jetstream_confirms() {
+    // NATS próprio, sem o stream: o JetStream não confirma nada.
+    let mut infra = infra().await;
+    let (nats_url, nats) = start_nats().await;
+    infra.nats_url = nats_url.clone();
+    infra._nats = Some(nats);
+    let mut svc = start_with(infra).await;
+    let account = open_account(&svc.db, 1_000).await;
+    let r = exec_one(&mut svc, reserve(&uid("pay"), &account, 100)).await;
+    assert_eq!(outcome(&r), Outcome::Applied);
+
+    let unmarked =
+        "SELECT count(*) FROM outbox WHERE payload->>'account_id' = $1 AND published_at IS NULL";
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(count(&svc.db, unmarked, &account).await, 1);
+
+    let mut changed = svc.nats.subscribe("ledger.changed").await.unwrap();
+    create_stream(&nats_url).await;
+    next_where(&mut changed, "account_id", &account).await;
+    timeout(WAIT, async {
+        while count(&svc.db, unmarked, &account).await != 0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("linha confirmada continuou sem marca");
+}
+
+#[tokio::test]
+async fn concurrent_same_command_id_has_one_effect() {
+    let svc = start().await;
+    let account = open_account(&svc.db, 1_000).await;
+    let payment = uid("pay");
+
+    let streams = (0..10).map(|_| {
+        let mut client = svc.client.clone();
+        let req = reserve(&payment, &account, 100);
+        async move { exec(&mut client, vec![req]).await.remove(0) }
+    });
+    let responses = futures::future::join_all(streams).await;
+    assert!(responses.iter().all(|r| outcome(r) == Outcome::Applied));
+    assert_eq!(responses.iter().filter(|r| !r.duplicate).count(), 1);
+    assert_eq!(balance(&svc.db, &account).await, (1_000, 100));
+    let events = "SELECT count(*) FROM outbox WHERE payload->>'account_id' = $1";
+    assert_eq!(count(&svc.db, events, &account).await, 1);
 }
