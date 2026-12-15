@@ -1,7 +1,12 @@
 # Constrói o pay-ledger-ms. A imagem não é publicada.
 FROM rust:1.97.0-slim-bookworm@sha256:6d220bf85c74e842a79da63997af8d2e74455c0b8847d8bb3a5888572334991d AS build
-# tonic-prost-build precisa do protoc.
-RUN apt-get update && apt-get install --yes --no-install-recommends protobuf-compiler && rm -rf /var/lib/apt/lists/*
+# tonic-prost-build precisa do protoc: release fixado, conferido pelo sha256.
+ARG PROTOC_VERSION=33.2
+ARG PROTOC_SHA256=b24b53f87c151bfd48b112fe4c3a6e6574e5198874f38036aff41df3456b8caf
+RUN apt-get update && apt-get install --yes --no-install-recommends curl unzip && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip" \
+    && echo "${PROTOC_SHA256}  /tmp/protoc.zip" | sha256sum -c - \
+    && unzip -q /tmp/protoc.zip -d /usr/local bin/protoc && rm /tmp/protoc.zip
 WORKDIR /src
 COPY . .
 # As consultas já conferidas ficam em .sqlx/: o build não precisa de banco.
