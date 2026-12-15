@@ -239,7 +239,7 @@ async fn finish(
     let settle = body.kind == "settle";
     let Some(amount_cents) = sqlx::query_scalar!(
         "UPDATE reservation
-         SET state = CASE WHEN $2 THEN 'SETTLED' ELSE 'RELEASED' END
+         SET state = CASE WHEN $2 THEN 'SETTLED' ELSE 'RELEASED' END, finished_at = now()
          WHERE payment_id = $1 AND state = 'OPEN' RETURNING amount_cents",
         payment_id,
         settle

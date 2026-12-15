@@ -28,7 +28,10 @@ CREATE TABLE reservation (
     payment_id text PRIMARY KEY,
     account_id text NOT NULL REFERENCES account,
     amount_cents bigint NOT NULL CHECK (amount_cents > 0),
-    state text NOT NULL DEFAULT 'OPEN' CHECK (state IN ('OPEN', 'SETTLED', 'RELEASED'))
+    state text NOT NULL DEFAULT 'OPEN' CHECK (state IN ('OPEN', 'SETTLED', 'RELEASED')),
+    -- Lidas pelo pay-recon-job (regras 5 e 6, janela de 60 s).
+    created_at timestamptz NOT NULL DEFAULT now(),
+    finished_at timestamptz
 );
 
 -- Lançamentos. Os de um mesmo transaction_id somam zero (regra 1). Positivo põe na conta.
