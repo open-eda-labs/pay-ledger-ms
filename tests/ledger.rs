@@ -32,6 +32,8 @@ use tonic_health::pb::{
 const SERVICE: &str = "ledger.v1.LedgerService";
 const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 const WAIT: Duration = Duration::from_secs(20);
+const NO_DOCKER: &str =
+    "Testcontainers não alcançou o Docker: suba o dockerd ou defina DATABASE_URL e NATS_URL";
 // Mesmas imagens, com digest, do compose.yaml do pay-platform.
 const PG_TAG: &str = "18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328";
 const NATS_TAG: &str =
@@ -54,7 +56,7 @@ async fn infra() -> Infra {
                 .with_tag(PG_TAG)
                 .start()
                 .await
-                .unwrap();
+                .expect(NO_DOCKER);
             let host = format!(
                 "{}:{}",
                 pg.get_host().await.unwrap(),
@@ -94,7 +96,7 @@ async fn start_nats() -> (String, ContainerAsync<GenericImage>) {
         .with_cmd(["-js"])
         .start()
         .await
-        .unwrap();
+        .expect(NO_DOCKER);
     let url = format!(
         "nats://{}:{}",
         nats.get_host().await.unwrap(),
