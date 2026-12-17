@@ -14,6 +14,9 @@ use crate::{
 /// Contrapartida no SPI de todo pagamento efetivado e de toda devolução recebida.
 pub(crate) const SPI_SETTLEMENT: &str = "internal:spi-settlement";
 
+/// Conflito nunca é repetição: nada foi guardado para este corpo.
+const CONFLICT: (Outcome, bool) = (Outcome::Conflict, false);
+
 /// Estouro de int64 em centavos: erro permanente, repetir dá o mesmo estouro.
 #[derive(Debug)]
 pub(crate) struct Overflow;
@@ -64,13 +67,13 @@ fn parse(req: &ExecuteRequest) -> Option<Body<'_>> {
 
 pub(crate) async fn execute(pool: &PgPool, req: ExecuteRequest) -> ExecuteResponse {
     let (outcome, duplicate) = match parse(&req) {
-        None => (Outcome::Conflict, false),
+        None => CONFLICT,
         Some(body) => {
             let traceparent = outbox::traceparent(&req.traceparent);
             match apply(pool, &req.command_id, &body, &traceparent).await {
                 Ok(result) => result,
                 // Permanente: nada é guardado, e repetir daria o mesmo conflito.
-                Err(error) if error.is::<Overflow>() => (Outcome::Conflict, false),
+                Err(error) if error.is::<Overflow>() => CONFLICT,
                 Err(error) => {
                     // Falha antes ou durante o commit: o efeito pode ter sido gravado; a
                     // repetição com o mesmo command_id responde duplicate=true.
@@ -153,7 +156,7 @@ async fn stored(
     // O command_id já fixa pagamento e comando; o corpo que sobra é conta e valor.
     let (account_id, amount_cents) = body.reserve.unzip();
     if (stored.account_id.as_deref(), stored.amount_cents) != (account_id, amount_cents) {
-        return Ok((Outcome::Conflict, false));
+        return Ok(CONFLICT);
     }
     let outcome = stored
         .outcome
