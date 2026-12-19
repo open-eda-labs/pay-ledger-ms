@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT posted_cents, reserved_cents FROM account WHERE id = $1 AND NOT closed FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "posted_cents",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "account",
+            "name": "posted_cents"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "reserved_cents",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "account",
+            "name": "reserved_cents"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "eecac195bb2a75ed1d22746046eb64ff479554507d88b88779fc0c1b51838984"
+}

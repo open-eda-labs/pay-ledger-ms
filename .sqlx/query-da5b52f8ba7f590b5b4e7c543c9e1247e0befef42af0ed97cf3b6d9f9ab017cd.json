@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT return_id, account_id, amount_cents, traceparent FROM return_received\n         WHERE payment_id = $1 AND pending ORDER BY received_at, return_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "return_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "return_received",
+            "name": "return_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "account_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "return_received",
+            "name": "account_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "amount_cents",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "return_received",
+            "name": "amount_cents"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "traceparent",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "return_received",
+            "name": "traceparent"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "da5b52f8ba7f590b5b4e7c543c9e1247e0befef42af0ed97cf3b6d9f9ab017cd"
+}

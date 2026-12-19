@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO reservation (payment_id, account_id, amount_cents) VALUES ($1, $2, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5ab1e9be6b2f8d3d95ea77aaa83108cc78ef8af43f7d94b8d492e3d4a2e8d3b0"
+}

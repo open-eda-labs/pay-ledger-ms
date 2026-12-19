@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE return_received SET credited_cents = $2 WHERE return_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a7bc4506e747c3d60a4f070ddfea4fa31e3c605e8c718fc9eaf48007c9365193"
+}

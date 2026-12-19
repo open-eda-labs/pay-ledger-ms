@@ -1,0 +1,42 @@
+[package]
+name = "pay-ledger-ms"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[dependencies]
+async-nats = "0.53"
+futures = "0.3"
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "json", "time"] }
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+tonic-health = "0.14"
+tonic-prost = "0.14"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+# Confere os eventos publicados contra contract/events; sem resolver referência remota.
+jsonschema = { version = "=0.66.1", default-features = false }
+serde_yaml_ng = "=0.10.0"
+testcontainers = "0.29"
+testcontainers-modules = { version = "0.16", features = ["postgres"] }
+
+[profile.release]
+# Estouro de inteiro em dinheiro vira pânico, nunca valor errado (ADR-0017, item 6).
+overflow-checks = true
+
+# Dinheiro só com aritmética conferida (checked_*), nunca ponto flutuante (ADR-0017, item 6).
+[lints.clippy]
+arithmetic_side_effects = "deny"
+float_arithmetic = "deny"

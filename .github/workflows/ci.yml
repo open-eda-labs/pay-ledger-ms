@@ -1,0 +1,62 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    uses: open-eda-labs/.github/.github/workflows/lint.yml@main
+  contract:
+    uses: open-eda-labs/.github/.github/workflows/contract.yml@main
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # As consultas conferidas na compilação vêm de .sqlx/; o banco só entra no prepare --check.
+      SQLX_OFFLINE: "true"
+    services:
+      postgres:
+        image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+        env:
+          # Banco descartável do job, só no localhost do runner.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: protoc
+        # Mesmo release fixado do Dockerfile, conferido pelo sha256.
+        env:
+          PROTOC_VERSION: "33.2"
+          PROTOC_SHA256: b24b53f87c151bfd48b112fe4c3a6e6574e5198874f38036aff41df3456b8caf
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/protoc.zip" "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          echo "${PROTOC_SHA256}  $RUNNER_TEMP/protoc.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+      - name: fmt
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: test
+        # Sem DATABASE_URL e NATS_URL: os testes sobem PostgreSQL e NATS com Testcontainers.
+        run: cargo test --locked
+      - name: sqlx prepare --check
+        env:
+          DATABASE_URL: postgres://pay_ledger@127.0.0.1:5432/postgres
+          SQLX_OFFLINE: "false"
+        run: |
+          cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres,rustls
+          psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -f tests/roles.sql
+          sqlx migrate run
+          cargo sqlx prepare --check -- --all-targets

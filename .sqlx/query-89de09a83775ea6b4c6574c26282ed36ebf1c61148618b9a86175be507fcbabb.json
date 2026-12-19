@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT closed, posted_cents, reserved_cents FROM account WHERE id = $1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "closed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "account",
+            "name": "closed"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "posted_cents",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "account",
+            "name": "posted_cents"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "reserved_cents",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "account",
+            "name": "reserved_cents"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "89de09a83775ea6b4c6574c26282ed36ebf1c61148618b9a86175be507fcbabb"
+}

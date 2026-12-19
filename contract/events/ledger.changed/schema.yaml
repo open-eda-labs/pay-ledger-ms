@@ -1,0 +1,48 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+title: ledger.changed
+description: >-
+  Publicado pelo pay-ledger-ms, pelo outbox, a cada mudança de saldo. Leva o estado
+  inteiro da conta; entry só vem quando a mudança gerou lançamento (reserva não gera).
+type: object
+additionalProperties: false
+required: [account_id, version, posted_cents, available_cents]
+properties:
+  account_id: {$ref: "#/$defs/id"}
+  version: {$ref: "#/$defs/version"}
+  posted_cents: {$ref: "#/$defs/balance_cents"}
+  available_cents: {$ref: "#/$defs/balance_cents"}
+  entry:
+    type: object
+    additionalProperties: false
+    required: [entry_id, payment_id, amount_cents, kind, booked_at]
+    properties:
+      entry_id: {$ref: "#/$defs/id"}
+      payment_id: {$ref: "#/$defs/id"}
+      amount_cents: {$ref: "#/$defs/cents"}
+      kind:
+        description: DEBIT tira da conta (pagamento efetivado); CREDIT põe na conta (devolução).
+        enum: [DEBIT, CREDIT]
+      booked_at: {$ref: "#/$defs/timestamp"}
+$defs:
+  balance_cents:
+    description: Saldo em centavos, nunca negativo (regra 2 do sistema).
+    type: integer
+    minimum: 0
+    maximum: 9223372036854775807
+  cents:
+    description: Dinheiro é inteiro em centavos, maior que zero, dentro do int64.
+    type: integer
+    minimum: 1
+    maximum: 9223372036854775807
+  id:
+    type: string
+    pattern: "^[A-Za-z0-9._:-]{1,64}$"
+  version:
+    description: Cresce 1 a cada mudança do agregado. Quem lê descarta versão menor ou igual à que já tem.
+    type: integer
+    minimum: 1
+    maximum: 9223372036854775807
+  timestamp:
+    description: RFC 3339 em UTC, terminado em Z. Pattern e não format, que no 2020-12 é só anotação e passaria calado.
+    type: string
+    pattern: "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z$"

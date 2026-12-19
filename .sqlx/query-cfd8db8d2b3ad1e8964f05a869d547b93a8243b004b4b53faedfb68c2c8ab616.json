@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE return_received SET pending = true WHERE return_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cfd8db8d2b3ad1e8964f05a869d547b93a8243b004b4b53faedfb68c2c8ab616"
+}
